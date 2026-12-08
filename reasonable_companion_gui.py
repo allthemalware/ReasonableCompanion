@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A small Tk interface for the Reasonable Companion pack downloader.
+"""A small Tk interface for the Reasonable Companion downloader.
 
 The downloader itself stays in :mod:`download_packs`; this file only gathers
 the same options in a graphical form and streams its normal output to a log.
@@ -70,6 +70,7 @@ class ReasonableCompanionApp:
         self.access_token = tk.StringVar()
         self.refresh_token = tk.StringVar()
         self.sync_cloud = tk.BooleanVar(value=True)
+        self.rack_extensions = tk.BooleanVar(value=True)
         self.verbose = tk.BooleanVar(value=False)
         self.status = tk.StringVar(value="Ready. Choose an action below.")
 
@@ -81,7 +82,7 @@ class ReasonableCompanionApp:
 
     def _configure_root(self):
         self.root.title("Reasonable Companion")
-        self.root.geometry("920x760")
+        self.root.geometry("920x820")
         self.root.minsize(780, 620)
         self.root.configure(bg=COLORS["background"])
         # Tk treats a tuple such as ("TkFixedFont", 10) as a family name and
@@ -145,13 +146,13 @@ class ReasonableCompanionApp:
         tk.Label(
             header,
             text="+----------------------------------------------------------+\n"
-                 "|  REASONABLE COMPANION  ::  REASON SOUND PACK INSTALLER   |\n"
+                 "|  REASONABLE COMPANION  ::  REASON CONTENT INSTALLER      |\n"
                  "+----------------------------------------------------------+",
             justify="left", anchor="w", bg=COLORS["background"], fg=COLORS["accent"],
             font=self.fixed_bold_font,
         ).pack(anchor="w")
         tk.Label(
-            header, text="Find, review, and install the packs your account can use.",
+            header, text="Find, review, and install the packs and Rack Extensions your account can use.",
             bg=COLORS["background"], fg=COLORS["muted"], anchor="w",
         ).pack(anchor="w", pady=(6, 0))
         tk.Label(
@@ -190,7 +191,7 @@ class ReasonableCompanionApp:
             fg=COLORS["muted"], wraplength=390, justify="left",
         ).grid(row=4 if self.system == "Linux" else 2, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
-        selection = self._section(form, "PACKS")
+        selection = self._section(form, "CONTENT")
         selection.grid(row=0, column=1, sticky="nsew", padx=(7, 0), pady=(0, 10))
         selection.columnconfigure(1, weight=1)
         self._label(selection, "First pack ID").grid(row=1, column=0, sticky="w", pady=4)
@@ -206,6 +207,9 @@ class ReasonableCompanionApp:
         )
         self._check(selection, "Show download progress and warnings", self.verbose).grid(
             row=5, column=0, columnspan=2, sticky="w", pady=2
+        )
+        self._check(selection, "Look for Rack Extensions (asks before installing)", self.rack_extensions).grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=2
         )
 
         auth = self._section(form, "SIGN IN")
@@ -233,7 +237,7 @@ class ReasonableCompanionApp:
         action.pack(fill="x", pady=(0, 10))
         self.scan_button = self._button(action, "[ Scan / Dry run ]", self._scan)
         self.scan_button.pack(side="left")
-        self.install_button = self._button(action, "[ Install packs ]", self._install, primary=True)
+        self.install_button = self._button(action, "[ Install ]", self._install, primary=True)
         self.install_button.pack(side="left", padx=(8, 0))
         tk.Label(
             action, textvariable=self.status, bg=COLORS["background"], fg=COLORS["muted"],
@@ -244,7 +248,7 @@ class ReasonableCompanionApp:
         log_frame.pack(fill="both", expand=True)
         log_frame.columnconfigure(0, weight=1)
         self._label(
-            log_frame, "Scan writes nothing. Install skips packs that already exist, so it is safe to run again.",
+            log_frame, "Scan writes nothing. Install skips what is already there. Close Reason before adding Rack Extensions.",
             fg=COLORS["muted"], wraplength=820,
         ).grid(row=1, column=0, sticky="w", pady=(0, 8))
         log_box = tk.Frame(log_frame, bg=COLORS["border"])
@@ -261,7 +265,7 @@ class ReasonableCompanionApp:
         scroll.pack(side="right", fill="y")
         self.log.tag_configure("stderr", foreground=COLORS["error"])
         self.log.tag_configure("system", foreground=COLORS["accent"])
-        self._write_log("Ready. Scan to list packs, then install when you are happy with the target.\n", "system")
+        self._write_log("Ready. Scan to see what is available, then install when you are happy with the target.\n", "system")
 
     def _show_auth_fields(self):
         for child in self.auth_detail.winfo_children():
@@ -322,6 +326,8 @@ class ReasonableCompanionApp:
             args.extend(("--wine-user", self.wine_user.get().strip()))
         if not self.sync_cloud.get():
             args.append("--no-sync")
+        if not self.rack_extensions.get():
+            args.append("--no-rack-extensions")
         if self.verbose.get():
             args.append("--verbose")
         if dry_run:
@@ -363,7 +369,7 @@ class ReasonableCompanionApp:
         self.running = True
         self.scan_button.configure(state="disabled")
         self.install_button.configure(state="disabled")
-        action = "Scanning catalog" if dry_run else "Installing packs"
+        action = "Scanning catalog" if dry_run else "Installing"
         self.status.set(action + "...")
         self._write_log("\n--- {} ---\n".format(action), "system")
         worker = threading.Thread(target=self._run, args=(args,), daemon=True)
@@ -373,12 +379,18 @@ class ReasonableCompanionApp:
         try:
             with contextlib.redirect_stdout(QueueWriter(self.output_queue, "stdout")), \
                     contextlib.redirect_stderr(QueueWriter(self.output_queue, "stderr")):
-                result = download_packs.main(args)
+                result = download_packs.main(args, confirm=self._ask)
             self.output_queue.put(("finished", result, None))
         except BaseException as error:
             # This should only be a programming-level failure; normal download
             # errors are already turned into a readable return code by main().
             self.output_queue.put(("crashed", error, None))
+
+    def _ask(self, question):
+        """Called on the worker thread; the dialog is shown by Tk's thread."""
+        reply = queue.Queue(maxsize=1)
+        self.output_queue.put(("ask", question, reply))
+        return reply.get()
 
     def _drain_output(self):
         try:
@@ -386,6 +398,8 @@ class ReasonableCompanionApp:
                 kind, value, extra = self.output_queue.get_nowait()
                 if kind == "output":
                     self._write_log(extra, "stderr" if value == "stderr" else None)
+                elif kind == "ask":
+                    extra.put(messagebox.askyesno("Rack Extensions", value, parent=self.root))
                 elif kind == "finished":
                     self._finish(value)
                 elif kind == "crashed":

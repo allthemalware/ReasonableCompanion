@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0 - 2026-12-08
+
+- Find Rack Extensions that are missing or out of date and offer to download
+  them; `--rack-extensions` and `--no-rack-extensions` decide in advance.
+- The desktop interface asks before installing Rack Extensions.
+
 ## 1.0.2 - 2026-11-26
 
 - Install packs whose archives contain characters Windows cannot store in a

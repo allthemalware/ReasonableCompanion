@@ -442,5 +442,217 @@ class DownloadPacksTests(unittest.TestCase):
             self.assertEqual(os.listdir(str(target)), [])
 
 
+DEVICE_FILES = {"Dev.data": "data", "Dev64.dll": "dll", "checksums.txt": "sums"}
+
+
+def _make_device(directory, folder, files=DEVICE_FILES):
+    path = Path(directory) / folder
+    path.mkdir(parents=True)
+    for name, data in files.items():
+        (path / name).write_text(data)
+    return path
+
+
+def _device(product_id="com.example.Dev", version="1.2.0", **extra):
+    device = {
+        "id": product_id, "version": version, "name": "Dev",
+        "unprotected": False, "has_metadata": False,
+    }
+    device.update(extra)
+    return device
+
+
+class RackExtensionTests(unittest.TestCase):
+    def _list(self, entries, subscriptions=None):
+        token = "{}.{}.sig".format(
+            "e30", base64.urlsafe_b64encode(b'{"user_id": 42}').decode().rstrip("=")
+        )
+        auth = download_packs.SessionAuth(access_token=token)
+        auth.subscriptions = subscriptions
+        with mock.patch.object(download_packs, "api_get", return_value=entries) as api_get, \
+                mock.patch("sys.stdout", io.StringIO()):
+            result = download_packs.list_rack_extensions(auth)
+        api_get.assert_called_once_with("device/all/42/", auth)
+        return result
+
+    def test_listing_follows_companions_rules(self):
+        entries = [
+            {"productId": "com.example.Owned", "fullName": "Owned", "latestOwnedVersion": "1.0.0"},
+            {"productId": "com.example.Newer", "fullName": "Newer", "latestOwnedVersion": "1.0.0",
+             "latestReleasedVersion": "1.1.0"},
+            {"productId": "com.example.Rented", "fullName": "Rented", "latestOwnedVersion": "1.0.0",
+             "includedInSubscription": True},
+            {"productId": "com.example.Stock", "fullName": "Stock", "latestOwnedVersion": "1.0.0",
+             "builtIn": True},
+            {"productId": "com.example.Free", "fullName": "Free", "latestOwnedVersion": "1.0.0",
+             "builtIn": True, "noCopyProtection": True},
+            {"productId": "../escape.x", "fullName": "Bad", "latestOwnedVersion": "1.0.0"},
+            {"productId": "com.example.NoRelease", "fullName": "None", "latestOwnedVersion": None},
+        ]
+        devices, needing = self._list(entries)
+        self.assertEqual([d["name"] for d in devices], ["Free", "Newer", "Owned"])
+        self.assertEqual(devices[1]["version"], "1.1.0")
+        self.assertEqual(needing, 1)
+
+        for status, expected in (("active", 0), ("canceled", 0), ("expired", 1)):
+            _, needing = self._list(entries, [{"product": "reasonplus", "status": status}])
+            self.assertEqual(needing, expected, status)
+
+    def test_subscriptions_come_from_the_newest_stored_state(self):
+        with tempfile.TemporaryDirectory() as db_dir:
+            (Path(db_dir) / "000001.log").write_bytes(
+                b'x{"subscriptions":[{"product":"reasonplus","status":"expired"}]}'
+                b'y{"subscriptions":[{"product":"reasonplus","status":"active"}]}'
+            )
+            self.assertEqual(
+                download_packs.discover_subscriptions(db_dir),
+                [{"product": "reasonplus", "status": "active"}],
+            )
+
+    def test_versions_compare_numerically_with_stages(self):
+        ordered = ["1.0.0d1", "1.0.0b2", "1.0.0", "1.0.0f1", "1.0.9", "1.0.10"]
+        self.assertEqual(sorted(reversed(ordered), key=download_packs.version_key), ordered)
+
+    def test_plan_finds_missing_and_outdated_devices(self):
+        with tempfile.TemporaryDirectory() as root:
+            re_dir = Path(root) / "RackExtensions"
+            _make_device(re_dir, "com.example.current.1.2.0")
+            _make_device(re_dir, "com.example.Ahead.2.0.0")
+            _make_device(re_dir, "com.example.Old.1.0.0")
+            _make_device(re_dir, "com.example.Broken.1.2.0", {"Dev.data": "x"})
+            _make_device(Path(root) / "Optional REs", "com.example.Optional.1.2.0")
+            devices = [
+                _device("com.example.Current"), _device("com.example.Ahead"),
+                _device("com.example.Old"), _device("com.example.Broken"),
+                _device("com.example.Missing"),
+                _device("com.example.Optional", unprotected=True),
+            ]
+            wanted, up_to_date = download_packs.plan_rack_extensions(devices, str(re_dir))
+        self.assertEqual(up_to_date, 3)
+        self.assertEqual(
+            [(d["id"], d["installed_version"]) for d in wanted],
+            [("com.example.Old", "1.0.0"), ("com.example.Broken", None), ("com.example.Missing", None)],
+        )
+
+    def test_download_addresses(self):
+        base = download_packs.RE_CDN_BASE
+        self.assertEqual(
+            download_packs.rack_extension_url(_device(), "Linux"), base + "/com.example.Dev-1.2.0-Win.o45"
+        )
+        self.assertEqual(
+            download_packs.rack_extension_url(_device(), "Darwin"), base + "/com.example.Dev-1.2.0-Mac.o45"
+        )
+        self.assertEqual(
+            download_packs.rack_extension_url(_device(unprotected=True), "Windows"),
+            base + "/optionals/com.example.Dev-1.2.0.zip",
+        )
+
+    def _install(self, root, published, device=None):
+        """Install with a fake CDN; ``published`` maps address suffix to zip members."""
+        re_dir = Path(root) / "Propellerhead Software" / "RackExtensions"
+        device = device or _device()
+        device["directory"] = str(re_dir)
+        requested = []
+
+        def fake_download(url, destination, verbose):
+            requested.append(url[len(download_packs.RE_CDN_BASE):])
+            if requested[-1] not in published:
+                raise urllib.error.HTTPError(url, 403, "denied", {}, None)
+            _write_zip(destination, published[requested[-1]])
+
+        with mock.patch.object(download_packs, "_download_to_file", side_effect=fake_download), \
+                mock.patch.object(download_packs.platform, "system", return_value="Linux"):
+            result = download_packs.install_rack_extension(device, _Auth())
+        return re_dir, result, requested
+
+    def test_install_adds_extras_and_metadata_and_replaces_the_old_version(self):
+        with tempfile.TemporaryDirectory() as root:
+            re_dir = Path(root) / "Propellerhead Software" / "RackExtensions"
+            _make_device(re_dir, "com.example.Dev.1.0.0")
+            _make_device(re_dir, "com.example.DevTwo.1.0.0")
+            metadata = [{"productId": "com.example.Dev", "metadata": {"tags": []}}]
+            with mock.patch.object(download_packs, "api_get", return_value=metadata):
+                _, result, _ = self._install(root, {
+                    "/com.example.Dev-1.2.0-Win.o45": DEVICE_FILES,
+                    "/hiresassets/com.example.Dev-1.2.0-ha.zip": {"Dev.datb": "hires"},
+                }, _device(has_metadata=True))
+            self.assertEqual(result, "installed")
+            self.assertEqual(
+                sorted(os.listdir(str(re_dir))), ["com.example.Dev.1.2.0", "com.example.DevTwo.1.0.0"]
+            )
+            installed = re_dir / "com.example.Dev.1.2.0"
+            self.assertEqual((installed / "Dev.datb").read_text(), "hires")
+            self.assertEqual(json.loads((installed / "Dev.rsmeta").read_text()), {"tags": []})
+            self.assertEqual(os.listdir(str(re_dir.parent)), ["RackExtensions"])
+
+    def test_install_without_a_published_download_leaves_the_old_version(self):
+        with tempfile.TemporaryDirectory() as root:
+            re_dir = Path(root) / "Propellerhead Software" / "RackExtensions"
+            _make_device(re_dir, "com.example.Dev.1.0.0")
+            _, result, _ = self._install(root, {})
+            self.assertEqual(result, "unavailable")
+            self.assertEqual(os.listdir(str(re_dir)), ["com.example.Dev.1.0.0"])
+
+    def test_install_rejects_an_incomplete_download(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(RuntimeError, "not a complete"):
+                self._install(root, {"/com.example.Dev-1.2.0-Win.o45": {"Dev.data": "x"}})
+            software = Path(root) / "Propellerhead Software"
+            self.assertEqual(os.listdir(str(software)), ["RackExtensions"])
+            self.assertEqual(os.listdir(str(software / "RackExtensions")), [])
+
+    def _run_main(self, arguments, answer=False):
+        with tempfile.TemporaryDirectory() as root:
+            install = {
+                "label": "test", "leveldb": None,
+                "packs_dir": os.path.join(root, "Packs"),
+                "re_dir": os.path.join(root, "RackExtensions"),
+            }
+            confirm = mock.Mock(return_value=answer)
+            output = io.StringIO()
+            with mock.patch.object(download_packs, "find_local_install", return_value=install), \
+                    mock.patch.object(download_packs, "SessionAuth", return_value=_Auth()), \
+                    mock.patch.object(download_packs, "list_released_packs", return_value=[]), \
+                    mock.patch.object(
+                        download_packs, "list_rack_extensions", return_value=([_device()], 0)
+                    ) as listing, \
+                    mock.patch.object(
+                        download_packs, "install_rack_extension", return_value="installed"
+                    ) as installer, \
+                    mock.patch("sys.stdout", output):
+                result = download_packs.main(["--token", "t"] + arguments, confirm=confirm)
+            self.assertEqual(os.listdir(root), [])
+        self.assertEqual(result, 0)
+        return listing, confirm, installer, output.getvalue()
+
+    def test_rack_extensions_are_only_downloaded_when_agreed(self):
+        _, confirm, installer, _ = self._run_main([], answer=False)
+        confirm.assert_called_once_with("Download 1 Rack Extension too?")
+        installer.assert_not_called()
+
+        _, _, installer, output = self._run_main([], answer=True)
+        installer.assert_called_once()
+        self.assertIn("Rack Extensions : 1 installed", output)
+
+        _, confirm, installer, _ = self._run_main(["--rack-extensions"])
+        confirm.assert_not_called()
+        installer.assert_called_once()
+
+    def test_rack_extension_dry_run_and_opt_out(self):
+        _, confirm, installer, output = self._run_main(["--dry-run", "--rack-extensions"])
+        self.assertIn("Dev 1.2.0", output)
+        confirm.assert_not_called()
+        installer.assert_not_called()
+
+        listing, confirm, _, _ = self._run_main(["--no-rack-extensions"])
+        listing.assert_not_called()
+        confirm.assert_not_called()
+
+    def test_nothing_is_asked_or_downloaded_without_a_terminal(self):
+        with mock.patch.object(download_packs.sys, "stdin", io.StringIO("y\n")), \
+                mock.patch("sys.stdout", io.StringIO()):
+            self.assertFalse(download_packs._ask_in_terminal("Download?"))
+
+
 if __name__ == "__main__":
     unittest.main()

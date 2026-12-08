@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download Reason sound packs that the authenticated account can access.
+"""Download Reason sound packs and Rack Extensions the account can access.
 
 The script deliberately uses only the Python standard library.  It supports
 native Windows/macOS installs and Wine prefixes on Linux.
@@ -26,10 +26,13 @@ import zipfile
 from pathlib import PurePosixPath
 
 
-__version__ = "1.0.2"
+__version__ = "1.1.0"
 
 API_BASE = "https://nautilus.reasonstudios.com"
 USER_AGENT = "ReasonCompanion/3.3.1"
+RE_CDN_BASE = "https://cdn.reasonstudios.com/re"
+# A canceled subscription stays usable until the paid period ends.
+SUBSCRIBED_STATUSES = ("active", "canceled")
 CATALOG_PAGE_SIZE = 100
 REQUEST_DELAY = 0.25
 DOWNLOAD_TIMEOUT = 3600
@@ -104,7 +107,7 @@ def _wine_user_names(wine_prefix, wine_user=None):
 
 
 def _profile(roaming_dir, label):
-    """Describe one Windows profile's Packs directory and Companion session."""
+    """Describe one Windows profile's content folders and Companion session."""
     packs_dir = os.path.join(roaming_dir, "Propellerhead Software", "Packs")
     sessions = []
     for name_rank, name in enumerate(COMPANION_NAMES):
@@ -115,6 +118,7 @@ def _profile(roaming_dir, label):
     return {
         "label": label,
         "packs_dir": packs_dir,
+        "re_dir": os.path.join(roaming_dir, "Propellerhead Software", "RackExtensions"),
         "leveldb": sessions[0][2] if sessions else None,
         "session_mtime": sessions[0][0] if sessions else 0.0,
         "session_is_current": bool(sessions) and sessions[0][1] == 0,
@@ -171,8 +175,8 @@ def wine_prefix_candidates():
 def find_local_install(wine_prefix=None, wine_user=None):
     """Choose one profile for both the Companion session and the Packs folder.
 
-    Returns a dict with ``packs_dir`` and ``leveldb`` (either may be None) and
-    a human-readable ``label``. Nothing is created or modified.
+    Returns a dict with ``packs_dir``, ``re_dir`` and ``leveldb`` (each may be
+    None) and a human-readable ``label``. Nothing is created or modified.
     """
     system = platform.system()
     if wine_prefix:
@@ -210,7 +214,7 @@ def find_local_install(wine_prefix=None, wine_user=None):
                 os.path.expanduser("~/Library/Application Support"), "macOS user profile"
             )]
         else:
-            return {"label": None, "packs_dir": None, "leveldb": None}
+            return {"label": None, "packs_dir": None, "re_dir": None, "leveldb": None}
 
     return max(profiles, key=_profile_rank)
 
@@ -222,6 +226,7 @@ _SESSION_OBJECT_RE = re.compile(
     r'(?=[^{}]*"refreshToken"\s*:\s*"(?P<refresh>[^"]+)")[^{}]*\}',
     re.DOTALL,
 )
+_SUBSCRIPTIONS_RE = re.compile(r'"subscriptions"\s*:\s*(\[[^\[\]]{0,65536}\])')
 
 
 class CompanionSessionExpired(RuntimeError):
@@ -232,22 +237,59 @@ class NotEnoughSpace(RuntimeError):
     """The disk cannot hold the next pack; continuing would only fail again."""
 
 
-def token_expiry(token):
-    """Return a JWT's ``exp`` claim without verifying it, or None."""
+def _token_claims(token):
+    """Return a JWT's claims without verifying them, or an empty dict."""
     parts = token.split(".") if isinstance(token, str) else []
     if len(parts) != 3:
-        return None
+        return {}
     try:
         payload = parts[1] + "=" * (-len(parts[1]) % 4)
-        expiry = json.loads(base64.urlsafe_b64decode(payload.encode("ascii"))).get("exp")
-    except (ValueError, TypeError, AttributeError):
-        return None
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except (ValueError, TypeError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def token_expiry(token):
+    """Return a JWT's ``exp`` claim, or None."""
+    expiry = _token_claims(token).get("exp")
     return expiry if isinstance(expiry, (int, float)) else None
+
+
+def token_user_id(token):
+    """Return the account ID named by an access token, or None."""
+    user_id = _token_claims(token).get("user_id")
+    return user_id if isinstance(user_id, int) else None
 
 
 def _expired(token, margin=TOKEN_EXPIRY_MARGIN):
     expiry = token_expiry(token)
     return expiry is not None and expiry - margin <= time.time()
+
+
+def _storage_contents(db_dir):
+    """Yield the text of Companion's LevelDB files, oldest first, read-only."""
+    files = []
+    for pattern in ("*.log", "*.ldb"):
+        files.extend(glob.glob(os.path.join(db_dir, pattern)))
+    for file_path in sorted(set(files), key=os.path.getmtime):
+        try:
+            with open(file_path, "rb") as handle:
+                yield handle.read().decode("latin1", errors="ignore")
+        except OSError:
+            continue
+
+
+def discover_subscriptions(db_dir):
+    """Return the subscription list Companion stored most recently, or None."""
+    found = None
+    for contents in _storage_contents(db_dir):
+        for match in _SUBSCRIPTIONS_RE.finditer(contents):
+            try:
+                found = json.loads(match.group(1))
+            except ValueError:
+                continue
+    return found
 
 
 def discover_session_tokens(db_dir):
@@ -257,19 +299,9 @@ def discover_session_tokens(db_dir):
     files, so the pair whose access token expires last is chosen; file order
     only breaks ties. The files are opened read-only.
     """
-    files = []
-    for pattern in ("*.log", "*.ldb"):
-        files.extend(glob.glob(os.path.join(db_dir, pattern)))
-    files = sorted(set(files), key=os.path.getmtime)
-
     best = None
     order = 0
-    for file_path in files:
-        try:
-            with open(file_path, "rb") as handle:
-                contents = handle.read().decode("latin1", errors="ignore")
-        except OSError:
-            continue
+    for contents in _storage_contents(db_dir):
         for match in _SESSION_OBJECT_RE.finditer(contents):
             order += 1
             expiry = token_expiry(match.group("access"))
@@ -309,6 +341,7 @@ class SessionAuth:
         self.companion_db = companion_db
         self.borrowed = False
         self.last_refresh = 0
+        self.subscriptions = None
 
         if not self.access_token and not self.refresh_token:
             if username and password:
@@ -338,6 +371,7 @@ class SessionAuth:
         self.access_token = tokens[0]
         # The refresh token is deliberately not kept; see the class docstring.
         self.refresh_token = None
+        self.subscriptions = discover_subscriptions(self.companion_db)
         if _expired(self.access_token):
             raise CompanionSessionExpired(COMPANION_EXPIRED_HELP)
         return changed
@@ -360,6 +394,7 @@ class SessionAuth:
 
         self.access_token = data.get("accessToken")
         self.refresh_token = data.get("refreshToken")
+        self.subscriptions = data.get("subscriptions")
         self.last_refresh = time.time()
         if not self.access_token:
             raise RuntimeError("Login succeeded but the response had no access token.")
@@ -415,6 +450,15 @@ class SessionAuth:
             if stale:
                 self.refresh()
         return self.access_token
+
+    def is_subscriber(self):
+        """True if this sign-in is known to have a running subscription."""
+        if not isinstance(self.subscriptions, list):
+            return False
+        return any(
+            isinstance(item, dict) and item.get("status") in SUBSCRIBED_STATUSES
+            for item in self.subscriptions
+        )
 
     def headers(self):
         return {"Authorization": "Bearer {}".format(self.get_token()), "User-Agent": USER_AGENT}
@@ -577,14 +621,24 @@ def get_installed_packs(packs_dir):
     }
 
 
-def _pack_folder_exists(packs_dir, title):
-    if os.path.lexists(os.path.join(packs_dir, title)):
+def _folder_exists(parent, name):
+    """Case-insensitive existence check, matching how Reason sees folders."""
+    if os.path.lexists(os.path.join(parent, name)):
         return True
     try:
-        names = os.listdir(packs_dir)
+        names = os.listdir(parent)
     except OSError:
         return False
-    return title.casefold() in {name.casefold() for name in names}
+    return name.casefold() in {entry.casefold() for entry in names}
+
+
+def _move_into_place(source, destination):
+    try:
+        os.rename(source, destination)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        shutil.move(source, destination)
 
 
 def clean_archive_artifacts(directory):
@@ -717,7 +771,7 @@ def download_and_extract(pack_id, title, download_url, auth, packs_dir, sync_clo
     """Download, safely unpack, index, and optionally register one pack."""
     title = validate_pack_title(title)
     destination = os.path.join(packs_dir, title)
-    if _pack_folder_exists(packs_dir, title):
+    if _folder_exists(packs_dir, title):
         return "skipped"
 
     os.makedirs(packs_dir, exist_ok=True)
@@ -737,14 +791,9 @@ def download_and_extract(pack_id, title, download_url, auth, packs_dir, sync_clo
 
             # Companion may have installed the same pack while this one was
             # downloading; never merge into or replace its folder.
-            if _pack_folder_exists(packs_dir, title):
+            if _folder_exists(packs_dir, title):
                 return "skipped"
-            try:
-                os.rename(extracted, destination)
-            except OSError as error:
-                if error.errno != errno.EXDEV:
-                    raise
-                shutil.move(extracted, destination)
+            _move_into_place(extracted, destination)
             moved_destination = True
 
         try:
@@ -783,11 +832,291 @@ def download_and_extract(pack_id, title, download_url, auth, packs_dir, sync_clo
         ) from error
 
 
+# -- Rack Extensions ---------------------------------------------------------
+
+_PRODUCT_ID_RE = re.compile(r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+")
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:([dabf])(\d+))?")
+_DEVICE_FOLDER_RE = re.compile(
+    r"(?P<product>.+?)\.(?P<version>\d+\.\d+\.\d+(?:[dabf]\d+)?)"
+)
+_BINARY_SUFFIXES = (".dll", ".dylib")
+
+
+def version_key(version):
+    """Sort key for a device version; stages run d < a < b < f (final)."""
+    major, minor, patch, stage, number = _VERSION_RE.fullmatch(version).groups()
+    return (int(major), int(minor), int(patch), "dabf".index(stage or "f"), int(number or 0))
+
+
+def list_rack_extensions(auth):
+    """List the Rack Extensions this account can use.
+
+    This follows Companion: devices that ship with Reason are left out, and so
+    are subscription devices when there is no running subscription. Returns
+    ``(devices, number_needing_a_subscription)``.
+    """
+    user_id = token_user_id(auth.get_token())
+    if user_id is None:
+        raise RuntimeError("The access token does not say which account it belongs to.")
+    data = api_get("device/all/{}/".format(user_id), auth)
+    if not isinstance(data, list) or not all(isinstance(entry, dict) for entry in data):
+        raise RuntimeError("The Rack Extension list returned an unexpected response.")
+
+    subscriber = auth.is_subscriber()
+    devices = {}
+    needing_subscription = 0
+    for entry in data:
+        unprotected = bool(entry.get("noCopyProtection"))
+        if entry.get("builtIn") and not unprotected:
+            continue
+        if entry.get("includedInSubscription") and not unprotected and not subscriber:
+            needing_subscription += 1
+            continue
+        product_id = entry.get("productId")
+        version_field = "latestReleasedVersion" if "latestReleasedVersion" in entry else "latestOwnedVersion"
+        version = entry.get(version_field)
+        # Both values become part of a folder name and a download address.
+        if not (
+            isinstance(product_id, str) and _PRODUCT_ID_RE.fullmatch(product_id)
+            and isinstance(version, str) and _VERSION_RE.fullmatch(version)
+        ):
+            print("  ! ignoring a Rack Extension with an unexpected ID or version: {!r} {!r}".format(
+                product_id, version,
+            ))
+            continue
+        name = entry.get("fullName")
+        devices[product_id.casefold()] = {
+            "id": product_id,
+            "version": version,
+            "name": name if isinstance(name, str) and name.isprintable() else product_id,
+            "unprotected": unprotected,
+            # The service spells this field this way.
+            "has_metadata": bool(entry.get("metadataAvaliable")),
+        }
+    ordered = sorted(devices.values(), key=lambda device: device["name"].casefold())
+    return ordered, needing_subscription
+
+
+def _is_complete_device(path):
+    """Companion's test for a usable device folder."""
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return False
+    return (
+        "checksums.txt" in names
+        and any(name.endswith(".data") for name in names)
+        and any(name.endswith(_BINARY_SUFFIXES) for name in names)
+    )
+
+
+def installed_device_versions(directory):
+    """Map case-folded product IDs to ``[(version, folder name), ...]``."""
+    found = {}
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return found
+    for name in names:
+        match = _DEVICE_FOLDER_RE.fullmatch(name)
+        if match and _is_complete_device(os.path.join(directory, name)):
+            found.setdefault(match.group("product").casefold(), []).append(
+                (match.group("version"), name)
+            )
+    return found
+
+
+def device_directory(device, re_dir):
+    """Devices without copy protection live beside RackExtensions."""
+    if device["unprotected"]:
+        return os.path.join(os.path.dirname(re_dir), "Optional REs")
+    return re_dir
+
+
+def plan_rack_extensions(devices, re_dir):
+    """Return ``(devices to download, number already up to date)``."""
+    wanted = []
+    up_to_date = 0
+    installed = {}
+    for device in devices:
+        directory = device_directory(device, re_dir)
+        if directory not in installed:
+            installed[directory] = installed_device_versions(directory)
+        versions = [version for version, _ in installed[directory].get(device["id"].casefold(), [])]
+        newest = max(versions, key=version_key) if versions else None
+        if newest and version_key(newest) >= version_key(device["version"]):
+            up_to_date += 1
+        else:
+            wanted.append(dict(device, directory=directory, installed_version=newest))
+    return wanted, up_to_date
+
+
+def rack_extension_url(device, system):
+    name = "{}-{}".format(device["id"], device["version"])
+    if device["unprotected"]:
+        return "{}/optionals/{}.zip".format(RE_CDN_BASE, name)
+    # Linux installs run under Wine, so they need the Windows build.
+    return "{}/{}-{}.o45".format(RE_CDN_BASE, name, "Mac" if system == "Darwin" else "Win")
+
+
+def _extra_component_urls(device, extracted, system, machine):
+    """Addresses of add-ons that are published separately from some devices."""
+    if device["unprotected"]:
+        return []
+    name = "{}-{}".format(device["id"], device["version"])
+    files = os.listdir(extracted)
+    urls = []
+    if not any(filename.endswith(".datb") for filename in files):
+        urls.append("{}/hiresassets/{}-ha.zip".format(RE_CDN_BASE, name))
+    if system == "Darwin" and machine == "arm64" and not any(
+        filename.endswith("arm64.dylib") for filename in files
+    ):
+        urls.append("{}/arm64/{}-arm64.zip".format(RE_CDN_BASE, name))
+    return urls
+
+
+def _download_if_published(url, destination, verbose):
+    """Download one CDN file; False if no such file is published."""
+    try:
+        _download_to_file(url, destination, verbose)
+    except urllib.error.HTTPError as error:
+        if error.code in (403, 404):
+            return False
+        raise
+    return True
+
+
+def _write_device_metadata(device, destination, auth):
+    query = urllib.parse.urlencode({"ids": device["id"]})
+    data = api_get("metadata/device/?" + query, auth)
+    for entry in data if isinstance(data, list) else []:
+        if entry.get("productId") == device["id"] and entry.get("metadata") is not None:
+            filename = device["id"].rsplit(".", 1)[-1] + ".rsmeta"
+            with open(os.path.join(destination, filename), "w", encoding="utf-8") as handle:
+                json.dump(entry["metadata"], handle, indent=2)
+
+
+def _remove_older_versions(device, directory):
+    """Remove superseded versions, as Companion does after an update."""
+    versions = installed_device_versions(directory).get(device["id"].casefold(), [])
+    for version, name in versions:
+        path = os.path.join(directory, name)
+        # "ignore" marks a folder that Companion is working on.
+        if version_key(version) >= version_key(device["version"]) or os.path.exists(
+            os.path.join(path, "ignore")
+        ):
+            continue
+        try:
+            if os.path.islink(path):
+                os.unlink(path)
+                continue
+            # Binaries first: if Reason has one locked, nothing else is lost.
+            for filename in os.listdir(path):
+                if filename.endswith(_BINARY_SUFFIXES):
+                    os.unlink(os.path.join(path, filename))
+            shutil.rmtree(path)
+        except OSError as error:
+            print("  ! could not remove the old version {}: {}".format(name, error))
+            # Companion deletes folders carrying this marker once Reason is closed.
+            try:
+                open(os.path.join(path, "delete"), "a").close()
+            except OSError:
+                pass
+
+
+def install_rack_extension(device, auth, verbose=False):
+    """Download and unpack one device from ``plan_rack_extensions``.
+
+    Returns "installed", "skipped" (it appeared in the meantime) or
+    "unavailable". Only files are placed; Reason checks licenses itself.
+    """
+    system = platform.system()
+    directory = device["directory"]
+    folder = "{}.{}".format(device["id"], device["version"])
+    destination = os.path.join(directory, folder)
+    if _folder_exists(directory, folder):
+        if _is_complete_device(destination):
+            return "skipped"
+        raise RuntimeError("{} exists but is incomplete; delete it and run again".format(destination))
+
+    os.makedirs(directory, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=staging_root(directory), prefix=STAGING_PREFIX) as work_dir:
+        archive_path = os.path.join(work_dir, "device.zip")
+        extracted = os.path.join(work_dir, "extracted")
+        os.mkdir(extracted)
+        if not _download_if_published(rack_extension_url(device, system), archive_path, verbose):
+            return "unavailable"
+        extract_archive(archive_path, extracted)
+        if not _is_complete_device(extracted):
+            raise RuntimeError("the download is not a complete Rack Extension")
+        for url in _extra_component_urls(device, extracted, system, platform.machine()):
+            if _download_if_published(url, archive_path, verbose):
+                extract_archive(archive_path, extracted)
+        if _folder_exists(directory, folder):
+            return "skipped"
+        _move_into_place(extracted, destination)
+
+    if device["has_metadata"]:
+        # Not fatal: Companion adds missing metadata the next time it runs.
+        try:
+            _write_device_metadata(device, destination, auth)
+        except Exception as error:
+            if verbose:
+                print("  ! metadata indexing skipped: {}".format(error))
+    _remove_older_versions(device, directory)
+    return "installed"
+
+
+def _scan_rack_extensions(auth, re_dir):
+    """Print what is missing or outdated and return it."""
+    devices, needing_subscription = list_rack_extensions(auth)
+    wanted, up_to_date = plan_rack_extensions(devices, re_dir)
+    print("Rack Extension directory: {}".format(re_dir))
+    for device in wanted:
+        if device["installed_version"]:
+            state = "update from {}".format(device["installed_version"])
+        else:
+            state = "available"
+        print("  {} {} — {}".format(device["name"], device["version"], state))
+    print("  {} to download, {} already installed".format(len(wanted), up_to_date))
+    if needing_subscription:
+        print(
+            "  {} left out: they need a Reason+ subscription, and none was found "
+            "for this sign-in".format(needing_subscription)
+        )
+    print()
+    return wanted
+
+
+def _install_rack_extensions(wanted, auth, stats, verbose):
+    """Install each device; return the error that should stop the run, if any."""
+    for device in wanted:
+        print("{} {} — downloading…".format(device["name"], device["version"]))
+        try:
+            result = install_rack_extension(device, auth, verbose=verbose)
+        except NotEnoughSpace as error:
+            print("  → stopped")
+            return error
+        except Exception as error:
+            print("  → error: {}".format(error))
+            stats["errors"] += 1
+            continue
+        if result == "installed":
+            print("  → installed ✓")
+            stats["rack_installed"] += 1
+        elif result == "unavailable":
+            print("  → no download is published for this system")
+            stats["rack_unavailable"] += 1
+        else:
+            print("  → already present")
+    return None
+
+
 # -- Command line ------------------------------------------------------------
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Download all currently released Reason packs available to your account.",
+        description="Download the Reason packs and Rack Extensions available to your account.",
     )
     parser.add_argument("--start", type=int, help="Only include pack IDs at or above this value")
     parser.add_argument("--end", type=int, help="Only include pack IDs at or below this value")
@@ -803,6 +1132,9 @@ def build_parser():
     )
     parser.add_argument("--token", help="Reason access token")
     parser.add_argument("--refresh-token", help="Reason refresh token")
+    rack = parser.add_mutually_exclusive_group()
+    rack.add_argument("--rack-extensions", action="store_true", help="Download Rack Extensions without asking")
+    rack.add_argument("--no-rack-extensions", action="store_true", help="Do not look for Rack Extensions")
     parser.add_argument("--no-sync", action="store_true", help="Do not register downloads with Companion cloud sync")
     parser.add_argument("--dry-run", action="store_true", help="List available packs without creating or downloading anything")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show download progress and non-fatal warnings")
@@ -831,7 +1163,21 @@ def _make_output_safe():
             pass
 
 
-def main(argv=None):
+def _ask_in_terminal(question):
+    """Ask a yes/no question; the answer is no when nobody can be asked."""
+    if sys.stdin is None or not sys.stdin.isatty():
+        print("Not asking without a terminal; use --rack-extensions to download them.")
+        return False
+    try:
+        answer = input("{} [y/N] ".format(question))
+    except EOFError:
+        print()
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def main(argv=None, confirm=_ask_in_terminal):
+    """Run the downloader; ``confirm(question)`` answers yes/no questions."""
     _make_output_safe()
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -915,9 +1261,38 @@ def main(argv=None):
         "skipped": 0,
         "unavailable": 0,
         "errors": 0,
+        "rack_installed": 0,
+        "rack_unavailable": 0,
     }
     aborted = None
-    for index, pack in enumerate(packs):
+
+    # Rack Extensions are scanned and offered before any download starts, so
+    # that a long run does not stop halfway to ask. They are installed first
+    # because, once listed, they download without the (short-lived) session.
+    wanted = None
+    if not args.no_rack_extensions:
+        if not install.get("re_dir"):
+            print("Rack Extensions: skipped, no Reason installation was found.\n")
+            if args.rack_extensions:
+                stats["errors"] += 1
+        else:
+            try:
+                wanted = _scan_rack_extensions(auth, install["re_dir"])
+            except CompanionSessionExpired as error:
+                print("Error: {}".format(error), file=sys.stderr)
+                return 1
+            except Exception as error:
+                print("Could not list Rack Extensions: {}\n".format(error), file=sys.stderr)
+                stats["errors"] += 1
+    if wanted and not args.dry_run:
+        question = "Download {} Rack Extension{} too?".format(len(wanted), "" if len(wanted) == 1 else "s")
+        if args.rack_extensions or confirm(question):
+            aborted = _install_rack_extensions(wanted, auth, stats, args.verbose)
+        else:
+            print("Skipping Rack Extensions.")
+        print()
+
+    for index, pack in enumerate([] if aborted else packs):
         pack_id = pack["id"]
         title = pack["title"]
         print("[{}] {}".format(pack_id, title), end="")
@@ -959,7 +1334,7 @@ def main(argv=None):
             aborted = error
             break
         except CompanionSessionExpired as error:
-            if _pack_folder_exists(packs_dir, title):
+            if _folder_exists(packs_dir, title):
                 stats["installed"] += 1
                 installed.add(title.casefold())
             aborted = error
@@ -984,6 +1359,13 @@ def main(argv=None):
     print("  Skipped     : {} (already installed)".format(stats["skipped"]))
     print("  Unavailable : {} (not entitled)".format(stats["unavailable"]))
     print("  Errors      : {}".format(stats["errors"]))
+    if wanted is not None:
+        if args.dry_run:
+            print("  Rack Extensions : {} to download".format(len(wanted)))
+        else:
+            print("  Rack Extensions : {} installed, {} without a download".format(
+                stats["rack_installed"], stats["rack_unavailable"],
+            ))
     if aborted:
         print("\n{}\nRun the script again to continue; installed packs are skipped.".format(aborted))
     return 1 if stats["errors"] or aborted else 0
