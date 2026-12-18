@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Remove the hidden `--password` option, which showed the password to anyone
+  who could list the machine's processes. Use `--password-stdin` or `--login`.
+- The desktop interface hands the password to the downloader directly instead
+  of through its argument list.
+
 ## 1.1.0 - 2026-12-08
 
 - Find Rack Extensions that are missing or out of date and offer to download

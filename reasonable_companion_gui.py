@@ -306,8 +306,13 @@ class ReasonableCompanionApp:
             self.wine_prefix.set(choice)
 
     def _arguments(self, dry_run):
-        """Build the command-line arguments after friendly form validation."""
+        """Build the arguments and password after friendly form validation.
+
+        The password is returned on its own so that it never goes into the
+        argument list.
+        """
         args = []
+        password = None
         start = self.start_id.get().strip()
         end = self.end_id.get().strip()
         for value, option in ((start, "--start"), (end, "--end")):
@@ -339,7 +344,7 @@ class ReasonableCompanionApp:
             password = self.password.get()
             if not username or not password:
                 raise ValueError("Enter both an email / username and password to sign in here.")
-            args.extend(("--login", "--username", username, "--password", password))
+            args.extend(("--login", "--username", username))
         elif method == "token":
             token = self.access_token.get().strip()
             refresh = self.refresh_token.get().strip()
@@ -349,7 +354,7 @@ class ReasonableCompanionApp:
                 args.extend(("--token", token))
             if refresh:
                 args.extend(("--refresh-token", refresh))
-        return args
+        return args, password
 
     def _scan(self):
         self._start(True)
@@ -361,7 +366,7 @@ class ReasonableCompanionApp:
         if self.running:
             return
         try:
-            args = self._arguments(dry_run)
+            args, password = self._arguments(dry_run)
         except ValueError as error:
             messagebox.showerror("Check the form", str(error), parent=self.root)
             return
@@ -372,14 +377,14 @@ class ReasonableCompanionApp:
         action = "Scanning catalog" if dry_run else "Installing"
         self.status.set(action + "...")
         self._write_log("\n--- {} ---\n".format(action), "system")
-        worker = threading.Thread(target=self._run, args=(args,), daemon=True)
+        worker = threading.Thread(target=self._run, args=(args, password), daemon=True)
         worker.start()
 
-    def _run(self, args):
+    def _run(self, args, password):
         try:
             with contextlib.redirect_stdout(QueueWriter(self.output_queue, "stdout")), \
                     contextlib.redirect_stderr(QueueWriter(self.output_queue, "stderr")):
-                result = download_packs.main(args, confirm=self._ask)
+                result = download_packs.main(args, confirm=self._ask, password=password)
             self.output_queue.put(("finished", result, None))
         except BaseException as error:
             # This should only be a programming-level failure; normal download
