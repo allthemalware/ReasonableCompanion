@@ -1125,7 +1125,6 @@ def build_parser():
     parser.add_argument("--wine-user", help="Wine user profile to use with --wine-prefix")
     parser.add_argument("--login", action="store_true", help="Prompt for Reason account credentials")
     parser.add_argument("-u", "--username", help="Reason account email or username")
-    parser.add_argument("-p", "--password", help=argparse.SUPPRESS)
     parser.add_argument(
         "--password-stdin", action="store_true",
         help="Read the Reason account password from standard input",
@@ -1176,8 +1175,12 @@ def _ask_in_terminal(question):
     return answer.strip().lower() in ("y", "yes")
 
 
-def main(argv=None, confirm=_ask_in_terminal):
-    """Run the downloader; ``confirm(question)`` answers yes/no questions."""
+def main(argv=None, confirm=_ask_in_terminal, password=None):
+    """Run the downloader; ``confirm(question)`` answers yes/no questions.
+
+    ``password`` lets a caller in the same process sign in without putting
+    the password in ``argv``, where other users could read it.
+    """
     _make_output_safe()
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1187,14 +1190,11 @@ def main(argv=None, confirm=_ask_in_terminal):
         parser.error("--end must be a positive pack ID")
     if args.start is not None and args.end is not None and args.start > args.end:
         parser.error("--start cannot be greater than --end")
-    if args.password and args.password_stdin:
-        parser.error("use only one of --password and --password-stdin")
-    if args.username and not (args.login or args.password or args.password_stdin):
-        parser.error("--username requires --login, --password, or --password-stdin")
+    if args.username and not (args.login or args.password_stdin):
+        parser.error("--username requires --login or --password-stdin")
     if args.wine_user and not args.wine_prefix and platform.system() != "Linux":
         parser.error("--wine-user requires --wine-prefix")
 
-    password = args.password
     if args.password_stdin:
         password = sys.stdin.readline().rstrip("\r\n")
         if not password:

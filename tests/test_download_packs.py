@@ -654,5 +654,35 @@ class RackExtensionTests(unittest.TestCase):
             self.assertFalse(download_packs._ask_in_terminal("Download?"))
 
 
+class PasswordTests(unittest.TestCase):
+    def _sign_in(self, arguments, **keywords):
+        with mock.patch.object(download_packs, "find_local_install", return_value=NO_INSTALL), \
+                mock.patch.object(download_packs, "SessionAuth", side_effect=RuntimeError("stop")) as auth, \
+                mock.patch.object(download_packs.getpass, "getpass") as prompt, \
+                mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch("sys.stderr", io.StringIO()):
+            with tempfile.TemporaryDirectory() as root:
+                result = download_packs.main(arguments + ["-o", root], **keywords)
+        self.assertEqual(result, 1)
+        return auth, prompt
+
+    def test_the_password_cannot_be_given_as_an_argument(self):
+        for option in ("--password", "-p"):
+            with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                download_packs.main(["--login", "--username", "me", option, "secret"])
+
+    def test_a_caller_can_pass_the_password_directly(self):
+        auth, prompt = self._sign_in(["--login", "--username", "me"], password="secret")
+        prompt.assert_not_called()
+        self.assertEqual(auth.call_args.kwargs["username"], "me")
+        self.assertEqual(auth.call_args.kwargs["password"], "secret")
+
+    def test_the_password_can_be_read_from_standard_input(self):
+        with mock.patch.object(download_packs.sys, "stdin", io.StringIO("secret\n")):
+            auth, prompt = self._sign_in(["--username", "me", "--password-stdin"])
+        prompt.assert_not_called()
+        self.assertEqual(auth.call_args.kwargs["password"], "secret")
+
+
 if __name__ == "__main__":
     unittest.main()
